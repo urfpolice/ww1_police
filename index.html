@@ -689,7 +689,11 @@ function bindEvents(){
 
 /* ============ Export / Import / Sync ============ */
 var SYNC_KEY='usp_sync_cfg';
-function syncCfg(){ try{return JSON.parse(localStorage.getItem(SYNC_KEY))||null;}catch(e){return null;} }
+function syncCfg(){
+  var d=null; try{d=JSON.parse(localStorage.getItem(SYNC_KEY))||null;}catch(e){d=null;}
+  if(d&&d.url&&d.key)return d;
+  return {url:'https://nrolekbdmpqnkwsxvgtd.supabase.co',key:'sb_publishable_1R2pQjlCUhdNszqnHVvjdg_56W4PDLi'};
+}
 function setSyncCfg(c){ try{localStorage.setItem(SYNC_KEY,JSON.stringify(c));}catch(e){} }
 
 function downloadJSON(name,obj){
@@ -726,10 +730,11 @@ function importData(){
 function openSyncModal(){
   var cfg=syncCfg()||{url:'',key:''};
   var h='<h3>Подключение общей базы (Supabase)</h3>'
-    +'<div class="sub">Вставьте URL проекта и anon-ключ. После подключения все данные live-синхронизируются между пользователями.</div>'
+    +'<div class="sub">Вставьте Supabase URL проекта и публичный (publishable / anon) ключ. Данные будут общие и будут обновляться у всех.</div>'
     +'<form onsubmit="return false">'
     +'<label>Supabase URL (например https://xyz.supabase.co)</label><input id="sync-url" value="'+esc(cfg.url)+'">'
-    +'<label>Anon / публичный ключ</label><textarea id="sync-key">'+esc(cfg.key)+'</textarea>'
+    +'<label>Публичный ключ (anon / publishable)</label><textarea id="sync-key">'+esc(cfg.key)+'</textarea>'
+    +'<p class="muted small full">Вставляйте только публичный ключ. Ключ service‑role / secret на сайт не вносите.</p>'
     +'</form>'
     +'<div id="modal-err" style="color:var(--bad);font-size:.85rem;min-height:16px"></div>'
     +'<div class="form-footer"><button class="btn ghost" data-x>Отмена</button><button class="btn" data-ok>Сохранить и подключить</button></div>';
@@ -742,49 +747,74 @@ function openSyncModal(){
   openModal(h);
 }
 
-var SUPABASE=null;
+/* Supabase via plain REST (no external SDK/CDN), polling for live updates */
+var SUPABASE=null;          // {url,key}
+var _pushLock=false;
+var _pollTimer=null;
+function baseUrl(){ return SUPABASE?SUPABASE.url.replace(/\/+$/,''):''; }
+function apiCall(method,query,body){
+  if(!SUPABASE)return Promise.reject(new Error('no-sync'));
+  var url=baseUrl()+'/rest/v1/usp_config'+ (query||'');
+  var init={method:method,headers:{
+    'apikey':SUPABASE.key,
+    'Authorization':'Bearer '+SUPABASE.key,
+    'Content-Type':'application/json'
+  }};
+  if(body!==undefined)init.body=JSON.stringify(body);
+  return fetch(url,init).then(function(r){
+    if(!r.ok)return r.text().then(function(t){throw new Error(r.status+' '+(t||'').slice(0,200));});
+    return r.status===204?null:r.json();
+  });
+}
 function connectSupabase(){
   var cfg=syncCfg();
   var st=$('#syncState'); var sc=$('#syncConfig');
   if(!cfg||!cfg.url||!cfg.key){
     if(st)st.textContent='локальное (localStorage)';
     if(sc)sc.textContent='';
-    SUPABASE=null;return false;
+    SUPABASE=null;stopPoll();return false;
   }
-  if(typeof window.supabase==='undefined'){
-    var s=document.createElement('script');
-    s.src='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
-    s.onload=function(){SUPABASE=window.supabase.createClient(cfg.url,cfg.key);return true;};
-    s.onerror=function(){if(st)st.textContent='ошибка загрузки Supabase SDK';return false;};
-    document.head.appendChild(s);
-    return true;
-  }
-  SUPABASE=window.supabase.createClient(cfg.url,cfg.key);
-  if(st)st.textContent='общая база (Supabase) — подключено';
-  if(sc)sc.textContent=cfg.url;
-  if(SUPABASE)syncFromDB();
+  SUPABASE={url:cfg.url,key:cfg.key};
+  apiCall('GET','?select=*').then(function(){
+    if(st)st.textContent='общая база (Supabase) — подключено';
+    if(sc)sc.textContent=cfg.url;
+    syncFromDB();startPoll();return true;
+  }).catch(function(e){
+    if(st)st.textContent='подключение не удалось';
+    if(sc)sc.textContent='ошибка: '+(e&&e.message?e.message:'');
+    return false;
+  });
   return true;
 }
-
-/* sync helpers: upsert whole DB into a single 'settings' table row is avoided;
-   we store data as JSON in one row 'usp_config'. For live, subscribe to changes. */
 function syncFromDB(){
   if(!SUPABASE)return;
-  SUPABASE.from('usp_config').upsert({id:1,payload:DB}).then(function(res){ if(res.error)console.warn('sync up err',res.error); });
+  apiCall('GET','?select=payload&id=eq.1').then(function(rows){
+    if(!rows||!rows.length){ return apiCall('POST','',{id:1,payload:DB}); }
+    return apiCall('PATCH','?id=eq.1',{payload:DB});
+  }).catch(function(e){console.warn('sync push',e);});
 }
-var _pushLock=false;
 function pushSync(){
   if(!SUPABASE||_pushLock)return;
   _pushLock=true;
-  SUPABASE.from('usp_config').upsert({id:1,payload:DB}).then(function(res){ _pushLock=false; if(res.error)console.warn('sync up err',res.error); })
-    .catch(function(){_pushLock=false;});
+  apiCall('GET','?select=id,payload&id=eq.1').then(function(rows){
+    if(!rows||!rows.length){ return apiCall('POST','',{id:1,payload:DB}); }
+    return apiCall('PATCH','?id=eq.1',{payload:DB});
+  }).then(function(){_pushLock=false;}).catch(function(e){_pushLock=false;console.warn('pushSync',e);});
 }
-function startRealtime(){
-  if(!SUPABASE)return;
-  SUPABASE.channel('usp-live').on('postgres_changes',{event:'*',schema:'public',table:'usp_config',filter:'id=eq.1'},
-    function(payload){ if(payload&&payload.new&&payload.new.payload){DB=payload.new.payload;persistRefresh();} })
-    .subscribe();
+function startPoll(){ stopPoll(); _pollTimer=setInterval(function(){pollOnce();},5000); }
+function stopPoll(){ if(_pollTimer){clearInterval(_pollTimer);_pollTimer=null;} }
+function pollOnce(){
+  if(!SUPABASE||_pushLock)return;
+  apiCall('GET','?select=payload&id=eq.1').then(function(rows){
+    var row=rows&&rows[0]; if(!row||!row.payload)return;
+    var remote=row.payload;
+    if(JSON.stringify(remote)!==JSON.stringify(DB)){
+      DB=remote; try{localStorage.setItem(STORE,JSON.stringify(DB));}catch(e){}
+      if(curUser())refresh();
+    }
+  }).catch(function(){});
 }
+function startRealtime(){ startPoll(); }
 function persistRefresh(){ persist();if(curUser())refresh(); }
 
 /* bind data buttons in admin view */
